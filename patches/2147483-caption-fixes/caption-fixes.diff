@@ -1,0 +1,316 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 6e82b04..146d50c 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,3 +1,10 @@
++## Unreleased
++
++- Support YouTube 21.47.483 with Morphe Patches 2.5.0.
++- Show AI captions on a cold start when the system caption setting turns captions on without a CC command.
++- Translate the player's own original track when the app language differs, instead of passing it through untranslated.
++- Keep a source-quoted reply when the quote starts or ends inside a transcript token; previously the whole block was rejected and the placeholder stayed up for minutes.
++
+ ## [1.6.0](https://github.com/YYDarlinker/morphe-ai-caption-translator/compare/v1.5.9...v1.6.0) (2026-10-30)
+ 
+ ### ✨ New Features
+diff --git a/application-host/src/main/java/app/yydarlinker/deepseekcaptions/CaptionPlayerAuthority.java b/application-host/src/main/java/app/yydarlinker/deepseekcaptions/CaptionPlayerAuthority.java
+index a024882..97eaabe 100644
+--- a/application-host/src/main/java/app/yydarlinker/deepseekcaptions/CaptionPlayerAuthority.java
++++ b/application-host/src/main/java/app/yydarlinker/deepseekcaptions/CaptionPlayerAuthority.java
+@@ -122,6 +122,11 @@ final class CaptionPlayerAuthority {
+                 && (!shortsOwner || (shortsSurfaceAllowed() && CaptionSurface.isShorts()));
+     }
+ 
++    /** True while Morphe's Shorts lifecycle has a Shorts surface open; ordinary videos are not. */
++    static boolean shortsOpen() {
++        return shortsStateKnown && shortsOpen;
++    }
++
+     static boolean shortsSurfaceAllowed() {
+         return !shortsStateKnown || shortsOpen;
+     }
+diff --git a/application-host/src/main/java/app/yydarlinker/deepseekcaptions/CaptionSessionReconciler.java b/application-host/src/main/java/app/yydarlinker/deepseekcaptions/CaptionSessionReconciler.java
+index 92a3a3f..5bc233c 100644
+--- a/application-host/src/main/java/app/yydarlinker/deepseekcaptions/CaptionSessionReconciler.java
++++ b/application-host/src/main/java/app/yydarlinker/deepseekcaptions/CaptionSessionReconciler.java
+@@ -4,6 +4,8 @@ import android.content.Context;
+ import android.os.Handler;
+ import android.os.Looper;
+ 
++import java.util.Locale;
++
+ /** Applies the current native selection in AI mode, subject to the official CC display gate. */
+ final class CaptionSessionReconciler {
+     private static final Object LOCK = new Object();
+@@ -118,7 +120,24 @@ final class CaptionSessionReconciler {
+     static boolean displayAllowed(Context c) {
+         return c != null && DeepSeekConfig.enabled(c)
+                 && !CaptionPlayerAuthority.shortsExitBlocked()
+-                && CaptionNativeProjection.ccState() == CaptionIntentPolicy.ON;
++                && nativeCaptionsVisible();
++    }
++
++    /**
++     * Captions are on, or the player itself committed a non-off track without a CC command. The
++     * second case is ordinary playback: the system caption setting and restored playback turn
++     * captions on without ever reporting a CC state, and the CC button may be missing entirely on
++     * a compact player. Treating that as "not permitted" left the native line suppressed with
++     * nothing in its place.
++     */
++    static boolean nativeCaptionsVisible() {
++        int state = CaptionNativeProjection.ccState();
++        if (state == CaptionIntentPolicy.ON) return true;
++        if (state != CaptionIntentPolicy.UNKNOWN) return false;
++        if (CaptionPlayerAuthority.shortsOpen()) return false;
++        if (CaptionPlayerAuthority.state() != CaptionPlayerAuthority.REGULAR) return false;
++        CaptionNativeProjection.Snapshot selected = CaptionNativeProjection.snapshot();
++        return selected.observed && selected.committed && !selected.off;
+     }
+ 
+     /** A catalogue, a prefetch URL and a previous video's language are never selection evidence. */
+@@ -290,9 +309,25 @@ final class CaptionSessionReconciler {
+ 
+     private static void apply(String reason) {
+         Context c = context;
+-        if (!displayAllowed(c)) return;
+-        CaptionSessionIntent intent = CaptionSessionIntent.load(c);
++        if (c == null) return;
+         CaptionNativeProjection.Snapshot selected = currentSelection();
++        if (selected == null) return;
++        /*
++         * A committed non-off track is playback-visible captions even when the CC button never
++         * reported a state: the system caption setting and restored playback turn captions on
++         * without a CC command, and waiting for one would leave the viewer with the native line
++         * suppressed and nothing in its place.
++         */
++        if (!displayAllowed(c)) {
++            if (reason.equals("native_selection"))
++                mark("INTENT_GATED",
++                        "cc=" + selected.ccState + ";committed=" + selected.committed
++                                + ";off=" + selected.off + ";observed=" + selected.observed
++                                + ";enabled=" + DeepSeekConfig.enabled(c)
++                                + ";video=" + selected.video);
++            return;
++        }
++        CaptionSessionIntent intent = CaptionSessionIntent.load(c);
+         if (!intent.aiEnabled || selected == null) return;
+         Session s;
+         boolean replace;
+@@ -308,6 +343,26 @@ final class CaptionSessionReconciler {
+ 
+         String url = selected.url;
+         boolean source = !selected.translated;
++        if (source) {
++            /*
++             * The player selected the speech's own track. That is the ordinary state of an English
++             * video for a Chinese viewer: YouTube has nothing translated to offer, so passing it
++             * through would leave the viewer with no translated captions at all. The automatic
++             * entry point is the viewer's own language; a track already written in it is still
++             * shown as it is.
++             */
++            String viewer = appTargetCode();
++            if (!viewer.isEmpty()
++                    && (selected.language == null
++                            || !SourceSelection.sameWritingLanguage(selected.language, viewer))) {
++                url = TargetLanguage.withCode(url, viewer);
++                source = false;
++                mark(
++                        "CAPTION_VIEWER_LANGUAGE_TARGET",
++                        "selected=" + selected.language + ";target=" + viewer + ";video="
++                                + selected.video);
++            }
++        }
+         if (!source) {
+             SourceSelection own = SourceTrackPolicy.ownTargetTrack(c, url);
+             if (own != null) {
+@@ -317,7 +372,8 @@ final class CaptionSessionReconciler {
+         }
+         if (!DeepSeekCaptionHook.isYouTubeTimedTextUrl(url)) return;
+         synchronized (LOCK) {
+-            if (session == null || !session.video.equals(selected.video) || !displayAllowed(c)
++            if (session == null || !session.video.equals(selected.video)
++                    || !displayAllowed(c)
+                     || CaptionNativeProjection.snapshot().revision != selected.revision
+                     || CaptionSessionIntent.load(c).revision != intent.revision) return;
+             bindCurrentEpoch(CaptionPlayerAuthority.ownerEpoch());
+@@ -339,6 +395,23 @@ final class CaptionSessionReconciler {
+                 + ";authority=player;mode=" + (source ? "source" : "translation"));
+     }
+ 
++    /** The language the viewer reads: the app's own locale, not the player's guess at it. */
++    private static String appTargetCode() {
++        Context c = context;
++        if (c == null) return "";
++        Locale locale = null;
++        try {
++            android.content.res.Configuration config = c.getResources().getConfiguration();
++            if (config.getLocales() != null && !config.getLocales().isEmpty())
++                locale = config.getLocales().get(0);
++        } catch (RuntimeException ignored) {
++            // Fall through to the process locale.
++        }
++        if (locale == null) locale = Locale.getDefault();
++        TargetLanguage target = TargetLanguage.fromCode(locale.toLanguageTag());
++        return target == null ? "" : target.code;
++    }
++
+     private static String key(Session s, CaptionSessionIntent intent,
+             CaptionNativeProjection.Snapshot selected) {
+         return s.video + "|" + s.epoch + "|" + intent.revision + "|" + selected.revision;
+diff --git a/docs/PROJECT-STATE.md b/docs/PROJECT-STATE.md
+index 0360654..9392eca 100644
+--- a/docs/PROJECT-STATE.md
++++ b/docs/PROJECT-STATE.md
+@@ -4,6 +4,8 @@
+ 
+ ## 当前版本与产品问题
+ 
++- 2026-12-14 迁移到 YouTube 21.47.483 并修复两个真机缺陷（本机 Mac 工作区 `~/work/ai-caption`，分支 `local/failover-1.6.0`，入口提交 `c66755d`）。安装包 `~/work/build/ai20.apk`，239493719 B，SHA-256 `1e419e99c623afa22b0f1044838cf8415231897f5bb71bc7f40a8bb7bdbbbe42`；其组成是 YouTube 21.47.483 通用 APK（APKMirror，arm64-v8a 起效）+ 官方 `v2.5.0__patches-2.5.0.mpp` + 本仓库 MPP（601253 B，SHA-256 `bf0da42fbaea021261fe4152172a96418774d434691bf6cde40434d922905f1d`），`-e "AI caption translator"` 独占并 `--force`，签名 `~/work/morphe-data/morphe-mac.keystore`（别名 `Morphe`）。移植点：Morphe 2.5.0 的 `FlyoutUtils` 改为单参 `menuInfo(View)`、`addFlyoutMenuItem` 需 `VIEW` 常量、divider 为 9 参构造，视频页设置键改名，相应改动在 `patches/.../CaptionQuickTogglePatch.kt` 与 `CaptionSettingsPatch.kt`；只打本仓库 MPP 会因 `Lapp/morphe/extension/youtube/addon/AddOnApi;` 缺失而失败，官方 MPP 必须同打。缺陷一“冷启动完全没有字幕”：系统设置或恢复播放在 `origin=DEFAULT` 下自动开 CC 时不产生 CC 命令，`ccState` 恒为 `UNKNOWN(-1)`，而原生字幕被压制，显示闸门全军覆没；改为 `CaptionSessionReconciler.nativeCaptionsVisible()`（`ON`→true，`OFF`→false，`UNKNOWN` 时要求常规播放器、非 Shorts、快照 `observed && committed && !off`），`displayAllowed()`、`apply()`、二次校验与 `CaptionOverlayV2.blocked()` 统一切换，并新增 `CaptionPlayerAuthority.shortsOpen()`；另使原文轨与 App 语言不同时改用 `appTargetCode()` 而非透传。放弃过“非 explicit 选择强置 `ccState(ON)`”，因破坏 `ShortsCaptionAuthorityTest` 等 5 例已回退。缺陷二“翻译中…”卡住约 2 分钟：source-only 回包要求逐事件引用原文，`RebuildProtocol.alignBySource` 用 `Arrays.binarySearch(starts,…)` 卡 token 边界且 `MAX_HOLE_CHARS=4`，模型摘句常在词中间截断（`why=g9 start=112 end=158 qlen=46`），整块作废后同块重新付费请求并退避，`block 64/65` 反复拒绝直至偶然通过；改为在 source-only 路径把引用端点吸附到所覆盖的 token，护栏为吸附后比原引用最多长 12 字符，ID 格式路径与覆盖率/空洞限制均未放宽。修后同一视频冷启动 `REBUILD_EVENTS_REJECTED` 为 0，源轨到译文 76 ms，3 秒内出中文字幕（修前 2 分钟）。测试 `translation-core` 400 例 4 失败、`extensions` 552 例 2 失败，`git stash` 到干净 `c66755d` 的失败集合完全一致（其中 2 例 `M6aConfigurationMechanismTest`），本轮零回归。证据与命令链见 `validation/runs/20261214-port-2147-and-stall-01/RESULT.zh-CN.md`（私有目录，不入公开仓库）；本轮 0 付费模型调用额外开销（仅真机正常翻译请求），已获用户授权提交与推送。
++
+ - 2026-10-31 发布收尾确认：已按用户授权以 compat2 行为正式发布 **1.6.0 / `release-1.6.0`**，发布于 2026-10-30 23:54:47（Asia/Shanghai）。标签 `v1.6.0` 为 `cfc8ba12b6e112be1a29248cf0a9d7e15d427c93`；main/dev 均已包含该发布提交，本地活动分支已同步。正式 MPP 595985 B，SHA-256 `c85730fb15761ad4e1eb15315ad1a1fea45466334b0b1c18c7787dc58b2bb37a`，本地同字节交付 `build/delivery/1.6.0/patches-1.6.0.mpp`。Release、CHANGELOG、Manager 描述中的简短英文兼容说明一致，README 版本表及公开元数据均已由既有发布流程更新。
+ 
+ - 发布作业 `41084232981` 完整成功；同次正式身份全检实际执行 core400 + extension552 项测试，零失败/跳过，工具、元数据、包、边界及凭据检查通过；源码指纹 `e5207764481458b335af2ce6af54453f67cac1fe14aa01a7729d3e31deade4af`。收尾已下载并逐字节核对最终 CI 资产、核验同次 XML 哈希及 GitHub 构建证明，main/dev 匿名 Manager 更新链均取得相同正式包。正式包与官方 2.0.0 的 YouTube 21.30.216/21.42.241/21.43.523、旧官方 1.48.0 的 21.41.525-SECONDARY 四组资源重编译和最终 DEX 审计全部通过。发布 prepare 与 publish 的 MPP 仅 manifest 内容不同，内嵌 MPE 与同次已测 MPE 完全相同；未重复发布、改标签或替换资产。完整收尾证据及入口恢复材料见 `validation/runs/20261031-release160-closeout-01/`。
+diff --git a/infrastructure/src/main/java/app/yydarlinker/deepseekcaptions/CaptionDiagnostics.java b/infrastructure/src/main/java/app/yydarlinker/deepseekcaptions/CaptionDiagnostics.java
+index e6ffaf1..7013235 100644
+--- a/infrastructure/src/main/java/app/yydarlinker/deepseekcaptions/CaptionDiagnostics.java
++++ b/infrastructure/src/main/java/app/yydarlinker/deepseekcaptions/CaptionDiagnostics.java
+@@ -37,12 +37,24 @@ final class CaptionDiagnostics {
+             String detail,
+             CaptionCredentialRef credential,
+             String mergeKey) {
++        // Temporary on-device debug lane: the same records are mirrored to logcat so a developer
++        // with adb can read them without opening the diagnostics panel. Remove before release.
++        try {
++            android.util.Log.i("CAPDIAG", stage + " | " + detail);
++        } catch (RuntimeException ignored) {
++            // Logging must never disturb playback.
++        }
+         if (context != null)
+             CaptionDiagnosticsWriter.enqueue(context, stage, detail, credential, mergeKey);
+     }
+ 
+     /** Legacy/context callers also enqueue without decrypting on playback or animation threads. */
+     static void mark(Context context, String stage, String detail) {
++        try {
++            android.util.Log.i("CAPDIAG", stage + " | " + detail);
++        } catch (RuntimeException ignored) {
++            // Logging must never disturb playback.
++        }
+         if (context != null)
+             CaptionDiagnosticsWriter.enqueueStored(
+                     context, stage, detail, SecureApiKey.captureCredential(context));
+diff --git a/patches/src/main/kotlin/app/yydarlinker/patches/deepseekcaptions/CaptionQuickTogglePatch.kt b/patches/src/main/kotlin/app/yydarlinker/patches/deepseekcaptions/CaptionQuickTogglePatch.kt
+index 10c3ac8..191cfe8 100644
+--- a/patches/src/main/kotlin/app/yydarlinker/patches/deepseekcaptions/CaptionQuickTogglePatch.kt
++++ b/patches/src/main/kotlin/app/yydarlinker/patches/deepseekcaptions/CaptionQuickTogglePatch.kt
+@@ -32,6 +32,7 @@ private const val DRAWABLE = "Landroid/graphics/drawable/Drawable;"
+ private const val CLICK_LISTENER = "Landroid/view/View\$OnClickListener;"
+ private const val RUNNABLE = "Ljava/lang/Runnable;"
+ private const val LINEAR_LAYOUT = "Landroid/widget/LinearLayout;"
++private const val VIEW = "Landroid/view/View;"
+ 
+ /** The name of the public bridge that is added to Morphe's `FlyoutUtils` for its non-public row inflater. */
+ private const val ADD_BUTTON_BRIDGE = "addonCaptionButton"
+@@ -57,7 +58,8 @@ internal fun BytecodePatchContext.prepareCaptionQuickToggle(): () -> Unit {
+     val runtime = mutableClassDefBy(QUICK_TOGGLE)
+ 
+     val addButton = utils.methods.staticMethod(FLYOUT_UTILS, "addFlyoutButton", "I", OBJECT, DRAWABLE, STRING, CLICK_LISTENER, "I")
+-    val menuInfo = utils.methods.staticMethod(FLYOUT_UTILS, "getFlyoutMenuInfo", null, OBJECT, "I")
++    // Morphe 2.5 takes the panel only; older bundles also passed the insertion index.
++    val menuInfo = utils.methods.staticMethod(FLYOUT_UTILS, "getFlyoutMenuInfo", null, OBJECT)
+     val containerClass = classDefBy(menuInfo.returnType)
+     if (containerClass.methods.none {
+             it.name == "menuContainer" && it.parameterTypes.isEmpty() && it.returnType == LINEAR_LAYOUT &&
+@@ -112,8 +114,12 @@ internal fun BytecodePatchContext.prepareCaptionQuickToggle(): () -> Unit {
+         code[index].call()?.let { call ->
+             call.definingClass == utils.type && (
+                 call.name == "addDivider" && call.returnType == "I" && call.parameterNames() == listOf(OBJECT, "I") ||
+-                call.name == "addFlyoutMenuItem" && call.returnType == "I" && call.parameterNames() == listOf(
+-                    OBJECT, DRAWABLE, STRING, CLICK_LISTENER, "I", "Z", utils.type.removeSuffix(";") + "\$FlyoutButtonResource;"
++                call.name == "addFlyoutMenuItem" && call.returnType == "I" && call.parameterNames() in listOf(
++                    listOf(OBJECT, DRAWABLE, STRING, CLICK_LISTENER, "I", "Z", utils.type.removeSuffix(";") + "\$FlyoutButtonResource;"),
++                    listOf(
++                        OBJECT, DRAWABLE, STRING, CLICK_LISTENER, "I", "Z",
++                        utils.type.removeSuffix(";") + "\$FlyoutButtonResource;", VIEW, "Z",
++                    ),
+                 )
+             )
+         } == true
+@@ -171,7 +177,7 @@ internal fun BytecodePatchContext.prepareCaptionQuickToggle(): () -> Unit {
+             1,
+             """
+                 const/4 v0, 0x0
+-                invoke-static {p0, v0}, ${menuInfo.id()}
++                invoke-static {p0}, ${menuInfo.id()}
+                 move-result-object v0
+                 if-nez v0, :container
+                 const/4 v0, 0x0
+diff --git a/patches/src/main/kotlin/app/yydarlinker/patches/deepseekcaptions/CaptionSettingsPatch.kt b/patches/src/main/kotlin/app/yydarlinker/patches/deepseekcaptions/CaptionSettingsPatch.kt
+index decdcd9..b9cfb3c 100644
+--- a/patches/src/main/kotlin/app/yydarlinker/patches/deepseekcaptions/CaptionSettingsPatch.kt
++++ b/patches/src/main/kotlin/app/yydarlinker/patches/deepseekcaptions/CaptionSettingsPatch.kt
+@@ -14,7 +14,11 @@ private const val KEY = "android:key"
+  * app language's collator. The key of the screen is the key of "Voice over translation" plus a suffix, so the
+  * collator puts it right after that row, in every language.
+  */
+-private const val VIDEO_PAGE_KEY = "morphe_settings_screen_12_video"
++private val VIDEO_PAGE_KEYS = listOf(
++    // Morphe 2.5 renamed the screen keys; the old name stays so 2.0 bundles still work.
++    "morphe_video_screen",
++    "morphe_settings_screen_12_video",
++)
+ private const val NARRATION_KEY = "morphe_vot_screen"
+ private const val SCREEN_KEY = "${NARRATION_KEY}__ai_captions"
+ 
+@@ -132,9 +136,13 @@ private fun ResourcePatchContext.addScreen() {
+     val found = morphePages.filter { get(it).exists() }
+     for (path in found) {
+         document(path).use { page ->
+-            val videoPages = page.elements().filter { it.getAttribute(KEY).startsWith(VIDEO_PAGE_KEY) }
++            val videoPages = page.elements().filter { element ->
++                VIDEO_PAGE_KEYS.any { element.getAttribute(KEY).startsWith(it) }
++            }
+             if (videoPages.size != 1) {
+-                throw PatchException("$path has ${videoPages.size} '$VIDEO_PAGE_KEY' screens, expected exactly one")
++                throw PatchException(
++                    "$path has ${videoPages.size} ${VIDEO_PAGE_KEYS.joinToString("/")} screens, expected exactly one",
++                )
+             }
+             val video = videoPages.single()
+             val narration = (0 until video.childNodes.length).map { video.childNodes.item(it) }
+diff --git a/translation-core/src/main/java/app/yydarlinker/deepseekcaptions/RebuildProtocol.java b/translation-core/src/main/java/app/yydarlinker/deepseekcaptions/RebuildProtocol.java
+index ce70e59..ed70ece 100644
+--- a/translation-core/src/main/java/app/yydarlinker/deepseekcaptions/RebuildProtocol.java
++++ b/translation-core/src/main/java/app/yydarlinker/deepseekcaptions/RebuildProtocol.java
+@@ -572,6 +572,18 @@ final class RebuildProtocol {
+             if (i == 0 && start != 0) return 0;
+             int end = start + quote.length();
+             int first = Arrays.binarySearch(starts, start), last = Arrays.binarySearch(starts, end);
++            if (quotesOnly && (first < 0 || last < 0)) {
++                /*
++                 * A quoted range may begin or end inside a token: transcripts split speaker
++                 * markers, numbers and contractions unpredictably, and a model that copies the
++                 * sentence cuts at word edges the tokenizer did not use. Snap to the tokens the
++                 * quote actually touches instead of discarding the whole block.
++                 */
++                if (first < 0) first = Math.max(0, -first - 2);
++                if (last < 0) last = -last - 1;
++                if (last <= first) return 0;
++                if (starts[last] - start > quote.length() + 12) return 0;
++            }
+             if (first < 0 || last < 0 || last <= first) return 0;
+             resolved[i][0] = b.from + first;
+             resolved[i][1] = b.from + last - 1;
+diff --git a/ui/src/main/java/app/yydarlinker/deepseekcaptions/CaptionOverlayV2.java b/ui/src/main/java/app/yydarlinker/deepseekcaptions/CaptionOverlayV2.java
+index 3db0c13..ac98b3f 100644
+--- a/ui/src/main/java/app/yydarlinker/deepseekcaptions/CaptionOverlayV2.java
++++ b/ui/src/main/java/app/yydarlinker/deepseekcaptions/CaptionOverlayV2.java
+@@ -260,7 +260,7 @@ final class CaptionOverlay {
+     }
+ 
+     private static boolean blocked() {
+-        return CaptionNativeProjection.ccState() != CaptionIntentPolicy.ON
++        return !CaptionSessionReconciler.nativeCaptionsVisible()
+                 || CaptionPlayerAuthority.shortsExitBlocked()
+                 || suppressed() || guardedExpansion();
+     }

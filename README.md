@@ -14,7 +14,7 @@
 |---|---|---|
 | 翻译网关 | `172.20.16.249:/opt/immersive-translator-gateway`（systemd: `immersive-translator`）<br>`192.168.2.97` 旧机已停止/禁用，保留回退 | 249 已部署并验证；公网反代已切到 249 |
 | 上游模型 | `http://172.20.16.90:8012/v1`（GPUStack/llama.cpp，`hy7b` 是 `hy1.8b` 的别名，7.5B） | 可用；249 到上游约 1ms |
-| 手机端 | OnePlus PJZ110 / Android 17，Morphe 补丁 `AI caption translator` | 已安装 `app.morphe.android.youtube` 21.43.523；API 地址为 249，WiFi/5G 双线路已实测 |
+| 手机端 | OnePlus PJZ110 / Android 17，Morphe 补丁 `AI caption translator` | 已安装 `app.morphe.android.youtube` **21.47.483**（Morphe 2.5.0 + 本站补丁 `patches/2147483-caption-fixes/`）；API 地址为 249，WiFi/5G 双线路已实测 |
 | 原桌面链路 | Firefox + 沉浸式翻译 + 油猴脚本 | 未改动，继续可用 |
 
 网关对外地址（带 `PATH_PREFIX`）：
@@ -29,7 +29,7 @@ http://192.168.2.97:8787/a2bxj5/v1/plain/chat/completions
 
 ```
         ┌────────────────────────────┐
-        │ 官方 YouTube 21.43.523      │  ← Morphe + AI caption translator 补丁
+        │ 官方 YouTube 21.47.483      │  ← Morphe + AI caption translator 补丁
         │ (com.google.android.youtube)│     每句字幕 → OpenAI 兼容请求
         └──────────────┬─────────────┘
                        │ http (YouTube 自带 NSC 已允许 cleartext)
@@ -92,6 +92,7 @@ docs/13-api-access.md          接口地址、认证、端点、curl 与 App 配
 docs/14-resource-audit.md      循环/CPU/内存/磁盘资源审计与优化建议
 docs/15-direct-hy7b-evaluation.md 直连 HY7B 公网的可行性与延迟/有效性评估
 docs/16-morphe-patch-model.md   Morphe 补丁模式：APK 二进制补丁，不是编译 YouTube
+docs/17-youtube-2147483-and-caption-fixes.md 21.47.483 迁移；冷启动无字幕与「翻译中…」卡死的根因与修复
 patches/                        对 immersive-context-booster 的补丁（server.py / run.sh）
 patches/endpoint-failover/      AI 字幕 App 的线路自动切换补丁（diff / mpp / 测试）
 scripts/build-patched-apk.sh    一键：拉分卷 → 合并 → 打补丁 → 安装
